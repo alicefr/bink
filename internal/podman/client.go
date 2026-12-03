@@ -264,6 +264,25 @@ func (c *Client) ContainerNetworkIP(ctx context.Context, container, networkName 
 	return settings.IPAddress, nil
 }
 
+// ContainerOnNetwork reports whether a container is attached to the given
+// network. A stopped container stays attached without having an address, so
+// this checks membership and not the presence of an IP.
+func (c *Client) ContainerOnNetwork(ctx context.Context, container, networkName string) (bool, error) {
+	if err := c.ensureConnection(); err != nil {
+		return false, err
+	}
+
+	data, err := containers.Inspect(c.withCtx(ctx), container, nil)
+	if err != nil {
+		return false, err
+	}
+	if data.NetworkSettings == nil {
+		return false, nil
+	}
+	_, ok := data.NetworkSettings.Networks[networkName]
+	return ok, nil
+}
+
 func (c *Client) ContainerExists(ctx context.Context, name string) (bool, error) {
 	if err := c.ensureConnection(); err != nil {
 		return false, err

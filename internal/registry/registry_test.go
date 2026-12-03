@@ -4,12 +4,17 @@
 package registry
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/bootc-dev/bink/internal/config"
 	. "github.com/onsi/gomega"
 	"go.podman.io/podman/v6/libpod/define"
 	"go.podman.io/podman/v6/pkg/errorhandling"
@@ -173,4 +178,118 @@ func TestGenerateHtpasswd(t *testing.T) {
 	g.Expect(found).To(BeTrue())
 	g.Expect(username).To(Equal("test-user"))
 	g.Expect(bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte("test-password"))).To(Succeed())
+}
+
+func TestPreferredRegistryIP(t *testing.T) {
+	tests := []struct {
+		name   string
+		subnet string
+		index  int
+		want   string
+	}{
+		{name: "first slot /24", subnet: "10.89.7.0/24", index: 0, want: "10.89.7.254"},
+		{name: "second slot /24", subnet: "10.89.7.0/24", index: 1, want: "10.89.7.253"},
+		{name: "first slot /16", subnet: "10.88.0.0/16", index: 0, want: "10.88.255.254"},
+		{name: "unaligned subnet", subnet: "10.89.7.17/24", index: 0, want: "10.89.7.254"},
+		{name: "small subnet /28", subnet: "192.168.1.16/28", index: 1, want: "192.168.1.29"},
+		{name: "too small", subnet: "192.168.1.0/30"},
+		{name: "index out of upper half", subnet: "192.168.1.16/28", index: 7},
+		{name: "negative index", subnet: "10.89.7.0/24", index: -1},
+		{name: "ipv6", subnet: "fd00::/64"},
+		{name: "empty", subnet: ""},
+		{name: "invalid", subnet: "not-a-subnet"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			got := preferredRegistryIP(tt.subnet, tt.index)
+			if tt.want == "" {
+				g.Expect(got).To(BeNil())
+				return
+			}
+			g.Expect(got.String()).To(Equal(tt.want))
+		})
+	}
+}
+
+func TestDisconnectFromNetwork(t *testing.T) {
+	const clusterNetwork = "test-cluster"
+
+	// networks maps a registry container to the networks it is attached to.
+	// A stopped container stays attached but reports an empty address.
+	tests := []struct {
+		name         string
+		networks     map[string][]string
+		wantDetached []string
+	}{
+		{
+			name: "stopped registry without an address is detached",
+			networks: map[string][]string{
+				config.RegistryContainerName: {clusterNetwork},
+			},
+			wantDetached: []string{config.RegistryContainerName},
+		},
+		{
+			name: "registries on other networks are left alone",
+			networks: map[string][]string{
+				config.RegistryContainerName:     {config.DefaultNetworkName},
+				config.AuthRegistryContainerName: {config.DefaultNetworkName, clusterNetwork},
+			},
+			wantDetached: []string{config.AuthRegistryContainerName},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			var mu sync.Mutex
+			var detached []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				path := r.URL.Path
+				switch {
+				case strings.HasSuffix(path, "/_ping"):
+					w.Header().Set("Libpod-API-Version", "5.5.2")
+				case strings.HasSuffix(path, "/disconnect"):
+					parts := strings.Split(path, "/")
+					var req struct{ Container string }
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					mu.Lock()
+					defer mu.Unlock()
+					if parts[len(parts)-2] == clusterNetwork {
+						detached = append(detached, req.Container)
+					}
+				case strings.HasSuffix(path, "/exists"), strings.HasSuffix(path, "/json"):
+					parts := strings.Split(path, "/")
+					nets, ok := tt.networks[parts[len(parts)-2]]
+					if !ok {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					if strings.HasSuffix(path, "/exists") {
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
+					settings := map[string]any{}
+					for _, n := range nets {
+						settings[n] = map[string]any{"IPAddress": ""}
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"NetworkSettings": map[string]any{"Networks": settings},
+					})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			t.Setenv("CONTAINER_HOST", "tcp://"+strings.TrimPrefix(srv.URL, "http://"))
+
+			mgr, err := NewManager()
+			g.Expect(err).ToNot(HaveOccurred())
+
+			g.Expect(mgr.DisconnectFromNetwork(context.Background(), clusterNetwork)).To(Succeed())
+			g.Expect(detached).To(ConsistOf(tt.wantDetached))
+		})
+	}
 }
