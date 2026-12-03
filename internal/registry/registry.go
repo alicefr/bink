@@ -303,12 +303,28 @@ func (m *Manager) UpdateAuthRegistryCredentials(ctx context.Context, username, p
 		return fmt.Errorf("auth registry container %q does not exist", config.AuthRegistryContainerName)
 	}
 
+	attached, err := m.podman.ContainerNetworkIPs(ctx, config.AuthRegistryContainerName)
+	if err != nil {
+		return fmt.Errorf("inspecting auth registry networks: %w", err)
+	}
+
 	if err := m.StopAuthRegistry(ctx); err != nil {
 		return fmt.Errorf("stopping auth registry for credential update: %w", err)
 	}
 
 	if err := m.EnsureAuthRegistry(ctx, username, password); err != nil {
 		return fmt.Errorf("restarting auth registry with new credentials: %w", err)
+	}
+
+	// The recreated container only joins the default network. Reattach it to
+	// the cluster networks, keeping the addresses the cluster DNS points at.
+	for networkName, ip := range attached {
+		if networkName == config.DefaultNetworkName {
+			continue
+		}
+		if _, err := m.connectContainer(ctx, config.AuthRegistryContainerName, networkName, net.ParseIP(ip).To4()); err != nil {
+			return fmt.Errorf("reconnecting auth registry to network %s: %w", networkName, err)
+		}
 	}
 
 	logrus.Infof("Auth registry credentials updated for user %q", username)
