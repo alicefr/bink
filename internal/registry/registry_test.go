@@ -280,3 +280,82 @@ func TestDisconnectFromNetwork(t *testing.T) {
 		})
 	}
 }
+
+// An exited auth registry stays attached to its cluster network without an
+// address. Rotating credentials must still reattach the replacement to it.
+func TestUpdateAuthRegistryCredentialsKeepsExitedMembership(t *testing.T) {
+	const clusterNetwork = "test-cluster"
+	g := NewWithT(t)
+
+	recreated, removed := false, false
+	connected := map[string][]string{}
+
+	srv := podmantest.New(t)
+	srv.Handle("", "images", "exists", func(w http.ResponseWriter, r *http.Request, name string) {
+		podmantest.NoContent(w)
+	})
+	srv.Handle("", "volumes", "create", func(w http.ResponseWriter, r *http.Request, name string) {
+		podmantest.JSON(w, map[string]any{"Name": config.RegistryVolume})
+	})
+	srv.Handle("", "containers", "create", func(w http.ResponseWriter, r *http.Request, name string) {
+		recreated = true
+		w.WriteHeader(http.StatusCreated)
+		podmantest.JSON(w, map[string]any{"Id": "new"})
+	})
+	srv.Handle("", "containers", "start", func(w http.ResponseWriter, r *http.Request, name string) {
+		podmantest.NoContent(w)
+	})
+	srv.Handle("", "containers", "stop", func(w http.ResponseWriter, r *http.Request, name string) {
+		podmantest.NoContent(w)
+	})
+	srv.Handle(http.MethodDelete, "containers", "", func(w http.ResponseWriter, r *http.Request, name string) {
+		removed = true
+		podmantest.JSON(w, []any{})
+	})
+	srv.Handle("", "containers", "exists", func(w http.ResponseWriter, r *http.Request, name string) {
+		if removed && !recreated {
+			podmantest.NotFound(w)
+			return
+		}
+		podmantest.NoContent(w)
+	})
+	srv.Handle("", "containers", "json", func(w http.ResponseWriter, r *http.Request, name string) {
+		if !recreated {
+			// The exited container is still attached without an address.
+			podmantest.JSON(w, podmantest.Inspect("exited", map[string]string{
+				config.DefaultNetworkName: "",
+				clusterNetwork:            "",
+			}))
+			return
+		}
+		networks := map[string]string{config.DefaultNetworkName: config.AuthRegistryStaticIP}
+		if ips := connected[clusterNetwork]; len(ips) > 0 {
+			networks[clusterNetwork] = ips[0]
+		}
+		podmantest.JSON(w, podmantest.Inspect("running", networks))
+	})
+	srv.Handle("", "networks", "json", func(w http.ResponseWriter, r *http.Request, name string) {
+		podmantest.JSON(w, map[string]any{
+			"name": clusterNetwork,
+			"subnets": []map[string]any{
+				{"subnet": "10.89.0.0/24", "gateway": "10.89.0.1"},
+			},
+		})
+	})
+	srv.Handle("", "networks", "connect", func(w http.ResponseWriter, r *http.Request, network string) {
+		var req struct {
+			StaticIPs []string `json:"static_ips"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		connected[network] = req.StaticIPs
+	})
+
+	mgr, err := NewManager()
+	g.Expect(err).ToNot(HaveOccurred())
+
+	networks, err := mgr.UpdateAuthRegistryCredentials(context.Background(), "user", "password")
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(networks).To(Equal([]string{clusterNetwork}))
+	g.Expect(connected).To(HaveKey(clusterNetwork))
+	g.Expect(connected[clusterNetwork]).To(Equal([]string{"10.89.0.253"}))
+}
