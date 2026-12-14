@@ -265,7 +265,14 @@ bink cluster start \
   --cluster-name composefs-test
 ```
 
-`make build-disk-image-composefs` wraps `make build-disk-image` with `BCVK_EXTRA_ARGS="--composefs-backend"`. Override the image name via `NODE_IMAGE_COMPOSEFS` (not `NODE_IMAGE`).
+`make build-disk-image-composefs` wraps `make build-disk-image` with `BOOTC_BACKEND=composefs` and `BCVK_EXTRA_ARGS="--composefs-backend"`. Override the image name via `NODE_IMAGE_COMPOSEFS` (not `NODE_IMAGE`).
+
+Disk images carry a `bink.bootc-backend` label (`ostree` or `composefs`), so they can be filtered by backend:
+
+```bash
+podman images --filter label=bink.bootc-backend=composefs
+podman inspect --format '{{ index .Config.Labels "bink.bootc-backend" }}' localhost/custom-node:disk-composefs
+```
 
 Verify the node is using the composefs backend:
 
