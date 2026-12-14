@@ -274,6 +274,8 @@ podman images --filter label=bink.bootc-backend=composefs
 podman inspect --format '{{ index .Config.Labels "bink.bootc-backend" }}' localhost/custom-node:disk-composefs
 ```
 
+When the node image has `bink.bootc-backend=composefs`, `bink cluster start` and `bink node add` default to `--boot-firmware uefi` and, for control-plane nodes, `--memory 2000`. Passing either flag explicitly overrides the default. Images without the label get no backend-specific defaults.
+
 Verify the node is using the composefs backend:
 
 ```bash
